@@ -1,0 +1,13 @@
+streamlit
+torch
+monai
+SimpleITK
+nibabel
+pydicom
+numpy
+scikit-image
+pyvista
+stpyvista
+trimesh
+plotly
+matplotlib
