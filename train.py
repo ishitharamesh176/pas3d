@@ -7,18 +7,17 @@ import numpy as np
 import torch
 import torch.nn as nn
 
-from torch.utils.data import DataLoader
 from sklearn.model_selection import train_test_split
 
-from monai.data import Dataset, list_data_collate
+from monai.data import Dataset, DataLoader, list_data_collate
 from monai.transforms import (
     Compose,
     LoadImaged,
     EnsureChannelFirstd,
-    EnsureTyped,
     ScaleIntensityd,
     RandCropByPosNegLabeld,
     RandFlipd,
+    EnsureTyped,
 )
 from monai.losses import DiceLoss
 from monai.inferers import sliding_window_inference
@@ -27,46 +26,59 @@ from core.model_unet import build_unet
 
 
 # -----------------------------
-# SETTINGS
+# CONFIGURATION
 # -----------------------------
+
+SEED = 42
 
 DATA_DIR = Path("../data")
 MODEL_DIR = Path("models")
 
-MODEL_DIR.mkdir(exist_ok=True)
+MODEL_DIR.mkdir(parents=True, exist_ok=True)
 
 DEVICE = torch.device(
     "cuda" if torch.cuda.is_available() else "cpu"
 )
 
 ROI_SIZE = (64, 64, 32)
+
 BATCH_SIZE = 1
-EPOCHS = 1
+EPOCHS = 30
+
 LEARNING_RATE = 1e-4
-SEED = 42
 
 
 # -----------------------------
 # REPRODUCIBILITY
 # -----------------------------
 
-random.seed(SEED)
-np.random.seed(SEED)
-torch.manual_seed(SEED)
+def set_seed(seed=SEED):
 
-if torch.cuda.is_available():
-    torch.cuda.manual_seed_all(SEED)
+    random.seed(seed)
+    np.random.seed(seed)
+
+    torch.manual_seed(seed)
+
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
 
 
 # -----------------------------
 # FIND DATASET FILES
 # -----------------------------
 
-def find_cases():
+def find_cases(folder):
 
     cases = []
 
-    for image_path in DATA_DIR.rglob("*_image.nii.gz"):
+    folder_path = DATA_DIR / folder
+
+    if not folder_path.exists():
+        raise FileNotFoundError(
+            f"Dataset folder not found: {folder_path}"
+        )
+
+    for image_path in folder_path.rglob("*_image.nii.gz"):
 
         case_folder = image_path.parent
         mask_path = case_folder / "mask.nii.gz"
@@ -90,29 +102,27 @@ def split_cases(cases):
 
     if len(cases) < 10:
         raise ValueError(
-            f"Only {len(cases)} cases found. "
-            "At least 10 cases are required."
+            f"Only {len(cases)} training cases found."
         )
 
-    train_cases, remaining_cases = train_test_split(
+    labels = [
+        case["case_id"].rsplit("_", 1)[-1]
+        for case in cases
+    ]
+
+    train_cases, val_cases = train_test_split(
         cases,
         test_size=0.2,
-        random_state=SEED
-    )
-
-    val_cases, test_cases = train_test_split(
-        remaining_cases,
-        test_size=0.5,
-        random_state=SEED
+        random_state=SEED,
+        stratify=labels
     )
 
     print("\nDATASET SPLIT")
     print("----------------------")
     print("Training:", len(train_cases))
     print("Validation:", len(val_cases))
-    print("Testing:", len(test_cases))
 
-    return train_cases, val_cases, test_cases
+    return train_cases, val_cases
 
 
 # -----------------------------
@@ -123,7 +133,9 @@ def get_train_transforms():
 
     return Compose([
 
-        LoadImaged(keys=["image", "label"]),
+        LoadImaged(
+            keys=["image", "label"]
+        ),
 
         EnsureChannelFirstd(
             keys=["image", "label"]
@@ -139,9 +151,7 @@ def get_train_transforms():
             spatial_size=ROI_SIZE,
             pos=1,
             neg=1,
-            num_samples=2,
-            image_key="image",
-            image_threshold=0
+            num_samples=2
         ),
 
         RandFlipd(
@@ -150,21 +160,30 @@ def get_train_transforms():
             spatial_axis=0
         ),
 
+        RandFlipd(
+            keys=["image", "label"],
+            prob=0.5,
+            spatial_axis=1
+        ),
+
         EnsureTyped(
             keys=["image", "label"]
         )
+
     ])
 
 
 # -----------------------------
-# VALIDATION TRANSFORMS
+# VALIDATION / TEST TRANSFORMS
 # -----------------------------
 
 def get_eval_transforms():
 
     return Compose([
 
-        LoadImaged(keys=["image", "label"]),
+        LoadImaged(
+            keys=["image", "label"]
+        ),
 
         EnsureChannelFirstd(
             keys=["image", "label"]
@@ -177,6 +196,7 @@ def get_eval_transforms():
         EnsureTyped(
             keys=["image", "label"]
         )
+
     ])
 
 
@@ -189,25 +209,25 @@ def calculate_dice(prediction, target):
     prediction = prediction.bool()
     target = target.bool()
 
-    intersection = (
-        prediction & target
-    ).sum().item()
+    intersection = torch.logical_and(
+        prediction, target
+    ).sum().float()
 
     denominator = (
-        prediction.sum().item()
-        + target.sum().item()
+        prediction.sum().float()
+        + target.sum().float()
     )
 
-    if denominator == 0:
+    if denominator.item() == 0:
         return 1.0
 
     return (
-        2.0 * intersection
-    ) / denominator
+        (2.0 * intersection) / denominator
+    ).item()
 
 
 # -----------------------------
-# VALIDATION
+# MODEL EVALUATION
 # -----------------------------
 
 def evaluate(model, loader):
@@ -220,28 +240,31 @@ def evaluate(model, loader):
 
         for batch in loader:
 
-            image = batch["image"].to(DEVICE)
-            label = batch["label"].to(DEVICE)
+            images = batch["image"].to(DEVICE)
+            labels = batch["label"].to(DEVICE)
 
-            logits = sliding_window_inference(
-                image,
-                ROI_SIZE,
-                1,
-                model
+            outputs = sliding_window_inference(
+                inputs=images,
+                roi_size=ROI_SIZE,
+                sw_batch_size=1,
+                predictor=model
             )
 
-            prediction = torch.argmax(
-                logits,
-                dim=1,
-                keepdim=True
+            predictions = torch.argmax(
+                outputs,
+                dim=1
             )
 
-            dice = calculate_dice(
-                prediction,
-                label > 0
-            )
+            targets = labels[:, 0].long()
 
-            scores.append(dice)
+            for i in range(predictions.shape[0]):
+
+                dice = calculate_dice(
+                    predictions[i],
+                    targets[i]
+                )
+
+                scores.append(dice)
 
     return float(np.mean(scores)) if scores else 0.0
 
@@ -252,17 +275,39 @@ def evaluate(model, loader):
 
 def train():
 
-    cases = find_cases()[:10]
+    set_seed()
 
-    if not cases:
+    # Load official training and test folders separately
+
+    train_val_cases = find_cases("train")
+    test_cases = find_cases("test")
+
+    if not train_val_cases or not test_cases:
 
         raise FileNotFoundError(
-            "No MRI cases found. Check the data folder."
+            "Training or test MRI cases not found."
         )
 
-    print(f"\nTotal cases found: {len(cases)}")
+    print("\nDATASET INFORMATION")
+    print("----------------------")
 
-    train_cases, val_cases, test_cases = split_cases(cases)
+    print(
+        "Training + validation cases:",
+        len(train_val_cases)
+    )
+
+    print(
+        "Official test cases:",
+        len(test_cases)
+    )
+
+    # Split only the official training folder
+
+    train_cases, val_cases = split_cases(
+        train_val_cases
+    )
+
+    # Create datasets
 
     train_dataset = Dataset(
         data=train_cases,
@@ -278,6 +323,8 @@ def train():
         data=test_cases,
         transform=get_eval_transforms()
     )
+
+    # Create data loaders
 
     train_loader = DataLoader(
         train_dataset,
@@ -301,15 +348,19 @@ def train():
         num_workers=0
     )
 
-    print("\nUsing device:", DEVICE)
+    # Build model
 
-    # Build 3D U-Net
+    print("\nBuilding U-Net...")
+
     model = build_unet(
         in_channels=1,
         out_channels=2
     ).to(DEVICE)
 
-    # Dice + Cross Entropy loss
+    print("U-Net created successfully!")
+
+    # Loss functions
+
     dice_loss = DiceLoss(
         to_onehot_y=True,
         softmax=True
@@ -317,16 +368,23 @@ def train():
 
     cross_entropy = nn.CrossEntropyLoss()
 
+    # Optimizer
+
     optimizer = torch.optim.Adam(
         model.parameters(),
         lr=LEARNING_RATE
     )
 
-    best_dice = -1.0
+    best_val_dice = 0.0
 
-    # -------------------------
-    # EPOCH LOOP
-    # -------------------------
+    best_model_path = MODEL_DIR / "best_model.pth"
+
+    # -----------------------------
+    # TRAINING LOOP
+    # -----------------------------
+
+    print("\nStarting training...")
+    print("Using device:", DEVICE)
 
     for epoch in range(EPOCHS):
 
@@ -336,21 +394,25 @@ def train():
 
         for batch in train_loader:
 
-            image = batch["image"].to(DEVICE)
+            images = batch["image"].to(DEVICE)
 
-            label = batch["label"].long().to(DEVICE)
+            labels = batch["label"].to(DEVICE)
 
             optimizer.zero_grad()
 
-            logits = model(image)
+            outputs = model(images)
 
-            loss = (
-                dice_loss(logits, label)
-                + cross_entropy(
-                    logits,
-                    label.squeeze(1)
-                )
+            dice = dice_loss(
+                outputs,
+                labels
             )
+
+            ce = cross_entropy(
+                outputs,
+                labels[:, 0].long()
+            )
+
+            loss = dice + ce
 
             loss.backward()
 
@@ -361,6 +423,8 @@ def train():
         average_loss = (
             epoch_loss / max(len(train_loader), 1)
         )
+
+        # Validation
 
         val_dice = evaluate(
             model,
@@ -374,45 +438,72 @@ def train():
         )
 
         # Save best model
-        if val_dice > best_dice:
 
-            best_dice = val_dice
+        if val_dice > best_val_dice:
+
+            best_val_dice = val_dice
 
             torch.save(
                 model.state_dict(),
-                MODEL_DIR / "best_model.pth"
+                best_model_path
             )
 
             print("Best model saved!")
 
-    # -------------------------
+    # -----------------------------
     # FINAL TEST EVALUATION
-    # -------------------------
+    # -----------------------------
+
+    print("\nLoading best model...")
+
+    if not best_model_path.exists():
+
+        raise FileNotFoundError(
+            "Best model weights were not saved."
+        )
 
     model.load_state_dict(
         torch.load(
-            MODEL_DIR / "best_model.pth",
-            map_location=DEVICE
+            best_model_path,
+            map_location=DEVICE,
+            weights_only=True
         )
     )
+
+    model.eval()
+
+    print("\nEvaluating on official test dataset...")
 
     test_dice = evaluate(
         model,
         test_loader
     )
 
+    # -----------------------------
+    # SAVE METRICS
+    # -----------------------------
+
     metrics = {
-        "best_validation_dice": best_dice,
-        "test_dice": test_dice,
-        "train_cases": len(train_cases),
+
+        "training_cases": len(train_cases),
+
         "validation_cases": len(val_cases),
-        "test_cases": len(test_cases)
+
+        "test_cases": len(test_cases),
+
+        "epochs": EPOCHS,
+
+        "best_validation_dice": best_val_dice,
+
+        "test_dice": test_dice,
+
+        "device": str(DEVICE)
+
     }
 
-    with open(
-        MODEL_DIR / "metrics.json",
-        "w"
-    ) as file:
+    metrics_path = MODEL_DIR / "metrics.json"
+
+    with open(metrics_path, "w") as file:
 
         json.dump(
             metrics,
@@ -420,12 +511,32 @@ def train():
             indent=4
         )
 
+    # -----------------------------
+    # FINAL OUTPUT
+    # -----------------------------
+
     print("\nTRAINING COMPLETED")
     print("----------------------")
-    print("Best validation Dice:", best_dice)
-    print("Test Dice:", test_dice)
-    print("Model saved in models/best_model.pth")
-    print("Metrics saved in models/metrics.json")
+
+    print(
+        "Best validation Dice:",
+        best_val_dice
+    )
+
+    print(
+        "Official test Dice:",
+        test_dice
+    )
+
+    print(
+        "Model saved:",
+        best_model_path
+    )
+
+    print(
+        "Metrics saved:",
+        metrics_path
+    )
 
 
 # -----------------------------
@@ -433,4 +544,5 @@ def train():
 # -----------------------------
 
 if __name__ == "__main__":
+
     train()
