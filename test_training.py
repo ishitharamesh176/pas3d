@@ -17,7 +17,7 @@ from core.model_unet import build_unet
 
 print("Finding one MRI case...")
 
-cases = find_cases()
+cases = find_cases("train")
 
 dataset = Dataset(
     data=cases[:1],

@@ -43,7 +43,7 @@ DEVICE = torch.device(
 ROI_SIZE = (64, 64, 32)
 
 BATCH_SIZE = 1
-EPOCHS = 30
+EPOCHS = 3
 
 LEARNING_RATE = 1e-4
 
@@ -377,7 +377,7 @@ def train():
 
     best_val_dice = 0.0
 
-    best_model_path = MODEL_DIR / "best_model.pth"
+    best_model_path = MODEL_DIR / "best_model_full.pth"
 
     # -----------------------------
     # TRAINING LOOP
@@ -501,7 +501,7 @@ def train():
 
     }
 
-    metrics_path = MODEL_DIR / "metrics.json"
+    metrics_path = MODEL_DIR / "metrics_full.json"
 
     with open(metrics_path, "w") as file:
 
